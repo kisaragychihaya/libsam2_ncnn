@@ -9,19 +9,19 @@ on:
   workflow_dispatch:
     inputs:
       encoder_param_url:
-        description: URL of sam2_encoder_fixed.ncnn.param
+        description: URL of sam2-small-encoder_fixed.ncnn.param
         required: false
         default: https://github.com/kisaragychihaya/libsam2_ncnn/releases/download/v0.2.0/sam2_encoder_fixed.ncnn.param
       encoder_bin_url:
-        description: URL of sam2_encoder_fixed.ncnn.bin
+        description: URL of sam2-small-encoder_fixed.ncnn.bin
         required: false
         default: https://github.com/kisaragychihaya/libsam2_ncnn/releases/download/v0.2.0/sam2_encoder_fixed.ncnn.bin
       decoder_param_url:
-        description: URL of sam2_decoder_fixed.ncnn.param
+        description: URL of sam2-small-decoder_fixed.ncnn.param
         required: false
         default: https://github.com/kisaragychihaya/libsam2_ncnn/releases/download/v0.2.0/sam2_decoder_fixed.ncnn.param
       decoder_bin_url:
-        description: URL of sam2_decoder_fixed.ncnn.bin
+        description: URL of sam2-small-decoder_fixed.ncnn.bin
         required: false
         default: https://github.com/kisaragychihaya/libsam2_ncnn/releases/download/v0.2.0/sam2_decoder_fixed.ncnn.bin
       prompt_bin_url:
@@ -174,13 +174,13 @@ jobs:
       - name: Download models
         shell: pwsh
         run: |
-          curl.exe -L --retry 3 --fail -o models/sam2_encoder_fixed.ncnn.param "${{ inputs.encoder_param_url || format('{0}/sam2_encoder_fixed.ncnn.param', env.MODEL_BASE_URL) }}"
+          curl.exe -L --retry 3 --fail -o models/sam2-small-encoder_fixed.ncnn.param "${{ inputs.encoder_param_url || format('{0}/sam2_encoder_fixed.ncnn.param', env.MODEL_BASE_URL) }}"
           if ($LASTEXITCODE -ne 0) { throw "encoder param download failed" }
-          curl.exe -L --retry 3 --fail -o models/sam2_encoder_fixed.ncnn.bin "${{ inputs.encoder_bin_url || format('{0}/sam2_encoder_fixed.ncnn.bin', env.MODEL_BASE_URL) }}"
+          curl.exe -L --retry 3 --fail -o models/sam2-small-encoder_fixed.ncnn.bin "${{ inputs.encoder_bin_url || format('{0}/sam2_encoder_fixed.ncnn.bin', env.MODEL_BASE_URL) }}"
           if ($LASTEXITCODE -ne 0) { throw "encoder bin download failed" }
-          curl.exe -L --retry 3 --fail -o models/sam2_decoder_fixed.ncnn.param "${{ inputs.decoder_param_url || format('{0}/sam2_decoder_fixed.ncnn.param', env.MODEL_BASE_URL) }}"
+          curl.exe -L --retry 3 --fail -o models/sam2-small-decoder_fixed.ncnn.param "${{ inputs.decoder_param_url || format('{0}/sam2_decoder_fixed.ncnn.param', env.MODEL_BASE_URL) }}"
           if ($LASTEXITCODE -ne 0) { throw "decoder param download failed" }
-          curl.exe -L --retry 3 --fail -o models/sam2_decoder_fixed.ncnn.bin "${{ inputs.decoder_bin_url || format('{0}/sam2_decoder_fixed.ncnn.bin', env.MODEL_BASE_URL) }}"
+          curl.exe -L --retry 3 --fail -o models/sam2-small-decoder_fixed.ncnn.bin "${{ inputs.decoder_bin_url || format('{0}/sam2_decoder_fixed.ncnn.bin', env.MODEL_BASE_URL) }}"
           if ($LASTEXITCODE -ne 0) { throw "decoder bin download failed" }
           curl.exe -L --retry 3 --fail -o models/sam2_prompt.bin "${{ inputs.prompt_bin_url || format('{0}/sam2_prompt.bin', env.MODEL_BASE_URL) }}"
           if ($LASTEXITCODE -ne 0) { throw "prompt bin download failed" }
@@ -202,8 +202,8 @@ jobs:
         shell: pwsh
         env:
           SAM2_DLL: ${{ github.workspace }}\bin\sam2_ncnn.dll
-          SAM2_ENCODER: ${{ github.workspace }}\models\sam2_encoder_fixed.ncnn.param
-          SAM2_DECODER: ${{ github.workspace }}\models\sam2_decoder_fixed.ncnn.param
+          SAM2_ENCODER: ${{ github.workspace }}\models\sam2-small-encoder_fixed.ncnn.param
+          SAM2_DECODER: ${{ github.workspace }}\models\sam2-small-decoder_fixed.ncnn.param
           SAM2_RUNS: ${{ inputs.runs }}
           SAM2_EXPECT: ${{ matrix.expect }}
           SAM2_ALLOW_CPU: ${{ matrix.allow_cpu }}

@@ -1,0 +1,88 @@
+// SAM2 encoder MatMul / InnerProduct(gemm case) for the ncnn Vulkan backend.
+//
+// The stock ncnn build has no Vulkan MatMul, so every attention MatMul in the
+// encoder silently falls back to the CPU with device<->host round trips. This
+// shader covers both overwritten layer types with one kernel:
+//
+//   MatMul (3D/4D batched): per batch, A is (w=K, h=M) row-major,
+//   B is (w=N, h=K) when transB=0 or (w=K, h=N) when transB=1,
+//   C is (w=N, h=M).
+//
+//   InnerProduct (2D gemm case): A is (w=K, h=M), the weight plays the role
+//   of B in transB=1 layout (w=K, h=N), optional bias over N.
+//
+// fp32 storage/arithmetic only (the DLL disables fp16 end-to-end), elempack 1
+// (packing layout disabled). One invocation computes one C element; the
+// N*M dimension is flattened onto x because Vulkan limits y/z to 65535 while
+// the InnerProduct M can be 65536.
+
+#version 450
+
+layout(constant_id = 0) const int bias_term = 0;
+layout(constant_id = 1) const int trans_b = 0;
+
+layout(push_constant) uniform parameter
+{
+    int M;     // rows of A / C per batch
+    int N;     // cols of B / C per batch
+    int K;     // reduction depth
+    int wA;    // A.w  (== K)
+    int csA;   // A.cstep in elements
+    int chA;   // A.c per depth slice
+    int baA;   // A batch (d*c); 1 means broadcast
+    int wB;    // B.w  (N when trans_b=0, K when trans_b=1)
+    int csB;
+    int chB;
+    int baB;   // B batch (d*c); 1 means broadcast
+    int wC;    // C.w  (== N)
+    int csC;
+    int chC;
+    int batch; // d*c of C
+} p;
+
+layout(binding = 0) readonly buffer blobA { float data_a[]; };
+layout(binding = 1) readonly buffer blobB { float data_b[]; };
+layout(binding = 2) writeonly buffer blobC { float data_c[]; };
+layout(binding = 3) readonly buffer blobBias { float data_bias[]; };
+
+void main()
+{
+    const int gx = int(gl_GlobalInvocationID.x); // flattened n + m * N
+    const int gy = int(gl_GlobalInvocationID.y); // batch index
+
+    if (gx >= p.M * p.N || gy >= p.batch)
+        return;
+
+    const int m = gx / p.N;
+    const int n = gx % p.N;
+
+    // flat batch index gy decomposes into (d, c); the d stride is cs*ch
+    const int pa = p.baA == 1 ? 0 : gy;
+    const int pb = p.baB == 1 ? 0 : gy;
+    const int offa = (pa / p.chA) * (p.csA * p.chA) + (pa % p.chA) * p.csA;
+    const int offb = (pb / p.chB) * (p.csB * p.chB) + (pb % p.chB) * p.csB;
+    const int offc = (gy / p.chC) * (p.csC * p.chC) + (gy % p.chC) * p.csC;
+
+    float sum = bias_term == 1 ? data_bias[n] : 0.f;
+
+    const int a_row = offa + m * p.wA;
+    if (trans_b == 0)
+    {
+        // B[k][n] at b_row(k) * wB + n, wB == N
+        for (int k = 0; k < p.K; k++)
+        {
+            sum += data_a[a_row + k] * data_b[offb + k * p.wB + n];
+        }
+    }
+    else
+    {
+        // B[n][k] at n * wB + k, wB == K
+        const int b_row = offb + n * p.wB;
+        for (int k = 0; k < p.K; k++)
+        {
+            sum += data_a[a_row + k] * data_b[b_row + k];
+        }
+    }
+
+    data_c[offc + m * p.wC + n] = sum;
+}

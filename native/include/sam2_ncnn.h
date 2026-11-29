@@ -49,8 +49,8 @@ SAM2_API const char* sam2_get_last_error(void);
  * destroying the Vulkan instance later during DLL unload can crash NVIDIA drivers. */
 SAM2_API void sam2_shutdown(void);
 
-/* model_path_utf8: UTF-8 path to sam2_encoder_fixed.ncnn.param (the matching
- * .bin must sit next to it). device_id: Vulkan device index when the Vulkan
+/* model_path_utf8: UTF-8 path to the encoder .param (e.g. sam2-small-encoder_fixed.ncnn.param;
+ * the matching .bin must sit next to it). device_id: Vulkan device index when the Vulkan
  * backend is compiled in (CPU build ignores it), 0 = default, must be >= 0.
  * Performs one dummy warmup inference so the first real call is not penalized
  * by provider graph compilation. Returns NULL on failure (see sam2_get_last_error). */

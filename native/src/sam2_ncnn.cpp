@@ -17,6 +17,12 @@
 #include <gpu.h>
 #include <mat.h>
 #include <net.h>
+#if SAM2_VULKAN
+#include <allocator.h>
+#include <command.h>
+
+#include "sam2_vulkan_layers.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -170,6 +176,8 @@ bool configure_net(ncnn::Net& net, int device_id, std::string& provider,
     // Packing changes the memory layout of extracted Mats; this DLL reads
     // channel planes directly, so keep everything unpacked.
     net.opt.use_packing_layout = false;
+    // TEMP A/B: disable lightmode buffer reuse to isolate lifetime bugs
+    if (std::getenv("SAM2_NO_LIGHTMODE") != nullptr) net.opt.lightmode = false;
 #if SAM2_VULKAN
     if (ncnn::get_gpu_count() > 0 && device_id < ncnn::get_gpu_count()) {
         net.opt.use_vulkan_compute = true;
@@ -194,6 +202,74 @@ bool configure_net(ncnn::Net& net, int device_id, std::string& provider,
     provider = kProviderCpu;
     return true;
 }
+
+#if SAM2_VULKAN
+// Blob/staging allocators borrowed from the device pool and kept for as long as
+// the handle - and every embedding it produced - is alive. Handing them to
+// Extractor::set_blob_vkallocator() leaves the extractor's own pool untouched,
+// so the VkMats it extracts stay valid after the extractor is destroyed.
+struct VkPool {
+    const ncnn::VulkanDevice* vkdev;
+    ncnn::VkAllocator* blob;
+    ncnn::VkAllocator* staging;
+    // CPU tensors of any layer the Vulkan backend cannot run; the net keeps
+    // these pooled for its own extractors, so a device-side extractor needs its
+    // own pair to avoid re-malloc'ing the same buffers on every call.
+    ncnn::PoolAllocator cpu_blob;
+    ncnn::UnlockedPoolAllocator cpu_workspace;
+
+    explicit VkPool(const ncnn::VulkanDevice* dev)
+        : vkdev(dev), blob(dev->acquire_blob_allocator()),
+          staging(dev->acquire_staging_allocator()) {}
+    ~VkPool() {
+        vkdev->reclaim_blob_allocator(blob);
+        vkdev->reclaim_staging_allocator(staging);
+    }
+    VkPool(const VkPool&) = delete;
+    VkPool& operator=(const VkPool&) = delete;
+};
+using VkPoolPtr = std::shared_ptr<VkPool>;
+
+// record_upload/record_download dereference both allocators, so never leave one
+// of them NULL. `base` carries the net's precision settings when there is one.
+ncnn::Option vk_option(const ncnn::Option* base, const VkPool* pool) {
+    ncnn::Option opt = base != nullptr ? *base : ncnn::Option();
+    opt.use_packing_layout = false;
+    opt.blob_vkallocator = pool->blob;
+    opt.workspace_vkallocator = pool->blob;
+    opt.staging_vkallocator = pool->staging;
+    return opt;
+}
+
+void set_extractor_pool(ncnn::Extractor& ex, VkPool* pool) {
+    ex.set_blob_vkallocator(pool->blob);
+    ex.set_workspace_vkallocator(pool->blob);
+    ex.set_staging_vkallocator(pool->staging);
+    ex.set_blob_allocator(&pool->cpu_blob);
+    ex.set_workspace_allocator(&pool->cpu_workspace);
+}
+
+// The packing VkCompute::record_upload() picks for a host plane: the decoder
+// graph has always been fed pack4 blobs wherever the channel count allows.
+int upload_elempack(const ncnn::VkMat& m) {
+    const int elemcount = m.elempack * (m.dims == 1 ? m.w : m.dims == 2 ? m.h : m.c);
+    return elemcount % 4 == 0 ? 4 : 1;
+}
+
+// Move a device-resident encoder output into the layout a host upload would
+// have produced, so the decoder sees the same blobs with no round trip.
+bool pack_like_upload(const ncnn::VkMat& src, ncnn::VkMat& dst, const ncnn::Option& opt,
+                      const ncnn::VulkanDevice* vkdev, ncnn::VkCompute& cmd) {
+    if (src.dims == 0) return false;
+    const int want = upload_elempack(src);
+    if (src.elempack == want) {
+        dst = src;
+        return true;
+    }
+    vkdev->convert_packing(src, dst, want, cmd, opt);
+    return dst.dims != 0;
+}
+#endif  // SAM2_VULKAN
 
 // Bilinear resize (half-pixel centers, the OpenCV INTER_LINEAR grid) + /255 +
 // ImageNet mean/std + HWC->CHW; identical recipe to the ORT build.
@@ -273,6 +349,16 @@ void embed_points(const PromptConsts& pc, const float* pts, const int32_t* label
     }
 }
 
+// dense = no_mask_embed broadcast to (256, 64, 64)
+void dense_plane(const PromptConsts& pc, std::vector<float>& out) {
+    out.resize(static_cast<size_t>(kEmbedCh) * kEmbedHw * kEmbedHw);
+    for (int c = 0; c < kEmbedCh; ++c) {
+        std::fill(out.begin() + static_cast<size_t>(c) * kEmbedHw * kEmbedHw,
+                  out.begin() + static_cast<size_t>(c + 1) * kEmbedHw * kEmbedHw,
+                  pc.no_mask[static_cast<size_t>(c)]);
+    }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -295,6 +381,10 @@ struct sam2_encoder {
     std::string provider;
     int device_id = 0;
     std::vector<float> scratch;
+#if SAM2_VULKAN
+    const ncnn::VulkanDevice* vkdev = nullptr;
+    VkPoolPtr pool;
+#endif
 };
 
 sam2_encoder_t* sam2_encoder_create(const char* model_path_utf8, int device_id) {
@@ -314,12 +404,23 @@ sam2_encoder_t* sam2_encoder_create(const char* model_path_utf8, int device_id) 
         if (!bin_path_from_param(model_path_utf8, bin_path)) return nullptr;
         std::string fallback_reason;
         configure_net(enc->net, device_id, enc->provider, fallback_reason);
+#if SAM2_VULKAN
+        // Replace the encoder's MatMul/InnerProduct with Vulkan kernels
+        // before loading; stock ncnn would run MatMul on the CPU.
+        if (enc->provider == kProviderPrimary) sam2::register_encoder_layer_overwrites(enc->net);
+#endif
         if (enc->net.load_param(model_path_utf8) != 0 ||
             enc->net.load_model(bin_path.c_str()) != 0) {
             set_error(std::string("sam2_encoder_create: failed to load ") +
                       model_path_utf8 + " / " + bin_path);
             return nullptr;
         }
+#if SAM2_VULKAN
+        if (enc->provider == kProviderPrimary) {
+            enc->vkdev = enc->net.vulkan_device();
+            enc->pool = std::make_shared<VkPool>(enc->vkdev);
+        }
+#endif
 
         // Warmup: compile the graph with a zero image so the first real call
         // is not charged for it.
@@ -351,9 +452,44 @@ const char* sam2_encoder_provider(const sam2_encoder_t* enc) {
 struct sam2_embedding {
     int image_w = 0;
     int image_h = 0;
-    std::vector<float> hr0;   // (256, 256, 256) CHW
+    std::vector<float> hr0;   // (256, 256, 256) CHW; empty while device-resident
     std::vector<float> hr1;   // (256, 128, 128) CHW
     std::vector<float> emb;   // (256, 64, 64)   CHW
+#if SAM2_VULKAN
+    const ncnn::VulkanDevice* vkdev = nullptr;
+    VkPoolPtr pool;           // keeps the buffers below alive with the embedding
+    ncnn::VkMat vk_hr0;
+    ncnn::VkMat vk_hr1;
+    ncnn::VkMat vk_emb;
+
+    // Pull the device planes back to the host (CPU decoder, or SAM2_DEBUG_DUMP).
+    bool download_to_host(std::vector<float>& out_hr0, std::vector<float>& out_hr1,
+                          std::vector<float>& out_emb) const {
+        ncnn::Option opt = vk_option(nullptr, pool.get());
+        ncnn::VkCompute cmd(vkdev);
+        ncnn::Mat m0, m1, m2;
+        cmd.record_download(vk_hr0, m0, opt);
+        cmd.record_download(vk_hr1, m1, opt);
+        cmd.record_download(vk_emb, m2, opt);
+        if (m0.empty() || m1.empty() || m2.empty()) {
+            set_error("sam2_embedding: device download failed");
+            return false;
+        }
+        cmd.submit_and_wait();
+        mat_to_chw(m0, out_hr0);
+        mat_to_chw(m1, out_hr1);
+        mat_to_chw(m2, out_emb);
+        return true;
+    }
+#endif
+
+    bool on_device() const {
+#if SAM2_VULKAN
+        return vk_emb.dims != 0;
+#else
+        return false;
+#endif
+    }
 };
 
 sam2_embedding_t* sam2_encoder_encode(sam2_encoder_t* enc, const unsigned char* rgb,
@@ -381,26 +517,67 @@ sam2_embedding_t* sam2_encoder_encode(sam2_encoder_t* enc, const unsigned char* 
         std::lock_guard<std::mutex> lock(enc->mu);
         preprocess_rgb(rgb, width, height, stride, enc->scratch);
 
-        ncnn::Mat in(kInputSize, kInputSize, kNumInputChannels, enc->scratch.data());
-        ncnn::Extractor ex = enc->net.create_extractor();
-        ex.input("in0", in);
-        ncnn::Mat m0, m1, m2;
-        if (ex.extract("out0", m0) != 0 || ex.extract("out1", m1) != 0 ||
-            ex.extract("out2", m2) != 0) {
-            set_error("sam2_encoder_encode: extractor failed");
-            return nullptr;
-        }
-
         std::unique_ptr<sam2_embedding> emb(new sam2_embedding());
         emb->image_w = width;
         emb->image_h = height;
-        mat_to_chw(m0, emb->hr0);
-        mat_to_chw(m1, emb->hr1);
-        mat_to_chw(m2, emb->emb);
+
+        const char* dump = std::getenv("SAM2_DEBUG_DUMP");
+        ncnn::Mat in(kInputSize, kInputSize, kNumInputChannels, enc->scratch.data());
+        ncnn::Mat m0, m1, m2;
+#if SAM2_VULKAN
+        if (enc->pool != nullptr) {
+            emb->vkdev = enc->vkdev;
+            emb->pool = enc->pool;
+            ncnn::Option opt = vk_option(&enc->net.opt, enc->pool.get());
+            ncnn::Extractor ex = enc->net.create_extractor();
+            set_extractor_pool(ex, enc->pool.get());
+            ex.input("in0", in);
+            ncnn::VkMat g0, g1, g2;
+            ncnn::VkCompute cmd(enc->vkdev);
+            if (ex.extract("out0", g0, cmd) != 0 || ex.extract("out1", g1, cmd) != 0 ||
+                ex.extract("out2", g2, cmd) != 0) {
+                set_error("sam2_encoder_encode: extractor failed");
+                return nullptr;
+            }
+            if (!pack_like_upload(g0, emb->vk_hr0, opt, enc->vkdev, cmd) ||
+                !pack_like_upload(g1, emb->vk_hr1, opt, enc->vkdev, cmd) ||
+                !pack_like_upload(g2, emb->vk_emb, opt, enc->vkdev, cmd)) {
+                set_error("sam2_encoder_encode: device repack failed");
+                return nullptr;
+            }
+            if (dump != nullptr) {
+                cmd.record_download(emb->vk_hr0, m0, opt);
+                cmd.record_download(emb->vk_hr1, m1, opt);
+                cmd.record_download(emb->vk_emb, m2, opt);
+                if (m0.empty() || m1.empty() || m2.empty()) {
+                    set_error("sam2_encoder_encode: debug download failed");
+                    return nullptr;
+                }
+            }
+            cmd.submit_and_wait();
+            if (dump != nullptr) {
+                mat_to_chw(m0, emb->hr0);
+                mat_to_chw(m1, emb->hr1);
+                mat_to_chw(m2, emb->emb);
+            }
+        } else
+#endif
+        {
+            ncnn::Extractor ex = enc->net.create_extractor();
+            ex.input("in0", in);
+            if (ex.extract("out0", m0) != 0 || ex.extract("out1", m1) != 0 ||
+                ex.extract("out2", m2) != 0) {
+                set_error("sam2_encoder_encode: extractor failed");
+                return nullptr;
+            }
+            mat_to_chw(m0, emb->hr0);
+            mat_to_chw(m1, emb->hr1);
+            mat_to_chw(m2, emb->emb);
+        }
 
         // SAM2_DEBUG_DUMP=<dir>: write the raw encoder inputs/outputs for
         // offline comparison against the reference pipeline (debug aid).
-        if (const char* dump = std::getenv("SAM2_DEBUG_DUMP")) {
+        if (dump != nullptr) {
             auto write = [dump](const char* name, const std::vector<float>& v, int c, int h, int w) {
                 std::string path = std::string(dump) + "/" + name;
                 FILE* f = nullptr;
@@ -434,6 +611,36 @@ struct sam2_decoder {
     std::string provider;
     int device_id = 0;
     PromptConsts pc;
+#if SAM2_VULKAN
+    const ncnn::VulkanDevice* vkdev = nullptr;
+    VkPoolPtr pool;
+    ncnn::VkMat vk_image_pe;   // uploaded once, reused by every decode
+    ncnn::VkMat vk_dense;
+
+    bool upload_constants() {
+        ncnn::Option opt = vk_option(&net.opt, pool.get());
+        std::vector<float> dense;
+        dense_plane(pc, dense);
+        ncnn::VkCompute cmd(vkdev);
+        cmd.record_upload(ncnn::Mat(kEmbedHw, kEmbedHw, kEmbedCh,
+                                    const_cast<float*>(pc.image_pe.data())), vk_image_pe, opt);
+        cmd.record_upload(ncnn::Mat(kEmbedHw, kEmbedHw, kEmbedCh, dense.data()), vk_dense, opt);
+        if (vk_image_pe.dims == 0 || vk_dense.dims == 0) {
+            set_error("sam2_decoder_create: constant upload failed");
+            return false;
+        }
+        cmd.submit_and_wait();
+        return true;
+    }
+#endif
+
+    bool on_device() const {
+#if SAM2_VULKAN
+        return pool != nullptr;
+#else
+        return false;
+#endif
+    }
 };
 
 sam2_decoder_t* sam2_decoder_create(const char* model_path_utf8, int device_id) {
@@ -462,6 +669,13 @@ sam2_decoder_t* sam2_decoder_create(const char* model_path_utf8, int device_id) 
                       model_path_utf8 + " / " + bin_path);
             return nullptr;
         }
+#if SAM2_VULKAN
+        if (dec->provider == kProviderPrimary) {
+            dec->vkdev = dec->net.vulkan_device();
+            dec->pool = std::make_shared<VkPool>(dec->vkdev);
+            if (!dec->upload_constants()) return nullptr;
+        }
+#endif
 
         // Warmup with a near-zero embedding and one center point. All-zero
         // inputs crash some ncnn builds on this graph (NaN paths in the
@@ -527,33 +741,98 @@ sam2_decode_result_t* sam2_decoder_decode(sam2_decoder_t* dec, const sam2_embedd
         embed_points(dec->pc, pts.data(), labels, n_points, sparse);
         const int rows = n_points + 1;
 
-        // dense = no_mask_embed broadcast to (256, 64, 64)
-        std::vector<float> dense(static_cast<size_t>(kEmbedCh) * kEmbedHw * kEmbedHw);
-        for (int c = 0; c < kEmbedCh; ++c) {
-            std::fill(dense.begin() + static_cast<size_t>(c) * kEmbedHw * kEmbedHw,
-                      dense.begin() + static_cast<size_t>(c + 1) * kEmbedHw * kEmbedHw,
-                      dec->pc.no_mask[static_cast<size_t>(c)]);
-        }
+        const char* dump = std::getenv("SAM2_DEBUG_DUMP");
+        std::vector<float> dense;
+        if (!dec->on_device() || dump != nullptr) dense_plane(dec->pc, dense);
 
-        ncnn::Extractor ex = dec->net.create_extractor();
-        ex.input("in0", ncnn::Mat(kEmbedHw, kEmbedHw, kEmbedCh,
-                                  const_cast<float*>(emb->emb.data())));
-        ex.input("in1", ncnn::Mat(kEmbedHw, kEmbedHw, kEmbedCh,
-                                  const_cast<float*>(dec->pc.image_pe.data())));
-        ex.input("in2", ncnn::Mat(kSparseDim, rows, sparse.data()));
-        ex.input("in3", ncnn::Mat(kEmbedHw, kEmbedHw, kEmbedCh, dense.data()));
-        ex.input("in4", ncnn::Mat(kInputSize / 4, kInputSize / 4, kEmbedCh,
-                                  const_cast<float*>(emb->hr0.data())));
-        ex.input("in5", ncnn::Mat(kInputSize / 8, kInputSize / 8, kEmbedCh,
-                                  const_cast<float*>(emb->hr1.data())));
+        // The vision features stay on the encoder's device unless the two ends
+        // did not land on the same one; the host planes are only materialized
+        // for the CPU provider and the debug dump.
+        const float* p_hr0 = emb->hr0.data();
+        const float* p_hr1 = emb->hr1.data();
+        const float* p_emb = emb->emb.data();
+#if SAM2_VULKAN
+        std::vector<float> hr0_host, hr1_host, emb_host;
+        ncnn::VkMat vk_hr0, vk_hr1, vk_emb;
+        if (emb->on_device()) {
+            const bool same_device = dec->on_device() && emb->vkdev == dec->vkdev;
+            if (same_device) {
+                vk_hr0 = emb->vk_hr0;
+                vk_hr1 = emb->vk_hr1;
+                vk_emb = emb->vk_emb;
+            }
+            if (!same_device || dump != nullptr) {
+                if (!emb->download_to_host(hr0_host, hr1_host, emb_host)) return nullptr;
+                p_hr0 = hr0_host.data();
+                p_hr1 = hr1_host.data();
+                p_emb = emb_host.data();
+            }
+        }
+        if (dec->on_device() && vk_emb.dims == 0) {
+            // encoder on the CPU (warmup dummy included) or on another device
+            ncnn::Option opt = vk_option(&dec->net.opt, dec->pool.get());
+            ncnn::VkCompute cmd(dec->vkdev);
+            cmd.record_upload(ncnn::Mat(kEmbedHw, kEmbedHw, kEmbedCh,
+                                        const_cast<float*>(p_emb)), vk_emb, opt);
+            cmd.record_upload(ncnn::Mat(kInputSize / 4, kInputSize / 4, kEmbedCh,
+                                        const_cast<float*>(p_hr0)), vk_hr0, opt);
+            cmd.record_upload(ncnn::Mat(kInputSize / 8, kInputSize / 8, kEmbedCh,
+                                        const_cast<float*>(p_hr1)), vk_hr1, opt);
+            if (vk_emb.dims == 0 || vk_hr0.dims == 0 || vk_hr1.dims == 0) {
+                set_error("sam2_decoder_decode: feature upload failed");
+                return nullptr;
+            }
+            cmd.submit_and_wait();
+        }
+#endif
 
         ncnn::Mat m_masks, m_iou;
-        if (ex.extract("out0", m_masks) != 0 || ex.extract("out1", m_iou) != 0) {
-            set_error("sam2_decoder_decode: extractor failed");
-            return nullptr;
+#if SAM2_VULKAN
+        if (dec->on_device()) {
+            ncnn::Option opt = vk_option(&dec->net.opt, dec->pool.get());
+            ncnn::Extractor ex = dec->net.create_extractor();
+            set_extractor_pool(ex, dec->pool.get());
+            ex.input("in0", vk_emb);
+            ex.input("in1", dec->vk_image_pe);
+            ex.input("in2", ncnn::Mat(kSparseDim, rows, sparse.data()));
+            ex.input("in3", dec->vk_dense);
+            ex.input("in4", vk_hr0);
+            ex.input("in5", vk_hr1);
+
+            ncnn::VkCompute cmd(dec->vkdev);
+            ncnn::VkMat vk_masks, vk_iou;
+            if (ex.extract("out0", vk_masks, cmd) != 0 || ex.extract("out1", vk_iou, cmd) != 0) {
+                set_error("sam2_decoder_decode: extractor failed");
+                return nullptr;
+            }
+            cmd.record_download(vk_masks, m_masks, opt);
+            cmd.record_download(vk_iou, m_iou, opt);
+            if (m_masks.empty() || m_iou.empty()) {
+                set_error("sam2_decoder_decode: mask download failed");
+                return nullptr;
+            }
+            cmd.submit_and_wait();
+        } else
+#endif
+        {
+            ncnn::Extractor ex = dec->net.create_extractor();
+            ex.input("in0", ncnn::Mat(kEmbedHw, kEmbedHw, kEmbedCh,
+                                      const_cast<float*>(p_emb)));
+            ex.input("in1", ncnn::Mat(kEmbedHw, kEmbedHw, kEmbedCh,
+                                      const_cast<float*>(dec->pc.image_pe.data())));
+            ex.input("in2", ncnn::Mat(kSparseDim, rows, sparse.data()));
+            ex.input("in3", ncnn::Mat(kEmbedHw, kEmbedHw, kEmbedCh, dense.data()));
+            ex.input("in4", ncnn::Mat(kInputSize / 4, kInputSize / 4, kEmbedCh,
+                                      const_cast<float*>(p_hr0)));
+            ex.input("in5", ncnn::Mat(kInputSize / 8, kInputSize / 8, kEmbedCh,
+                                      const_cast<float*>(p_hr1)));
+            if (ex.extract("out0", m_masks) != 0 || ex.extract("out1", m_iou) != 0) {
+                set_error("sam2_decoder_decode: extractor failed");
+                return nullptr;
+            }
         }
 
-        if (const char* dump = std::getenv("SAM2_DEBUG_DUMP")) {
+        if (dump != nullptr) {
             auto write = [dump](const char* name, const float* p, size_t n) {
                 std::string path = std::string(dump) + "/" + name;
                 FILE* f = nullptr;
@@ -564,9 +843,10 @@ sam2_decode_result_t* sam2_decoder_decode(sam2_decoder_t* dec, const sam2_embedd
                 fwrite(p, sizeof(float), n, f);
                 fclose(f);
             };
+            const size_t n_feat = static_cast<size_t>(kEmbedCh) * kEmbedHw * kEmbedHw;
             write("dbg_sparse.bin", sparse.data(), sparse.size());
             write("dbg_dense.bin", dense.data(), dense.size());
-            write("dbg_in_emb.bin", emb->emb.data(), emb->emb.size());
+            write("dbg_in_emb.bin", p_emb, n_feat);
         }
 
         std::unique_ptr<sam2_decode_result_t> res(new sam2_decode_result_t());

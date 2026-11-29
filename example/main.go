@@ -9,8 +9,8 @@
 // Environment overrides:
 //
 //	SAM2_DLL       absolute path of sam2_ncnn.dll   (default: next to the exe)
-//	SAM2_ENCODER   absolute path of sam2_encoder_fixed.ncnn.param
-//	SAM2_DECODER   absolute path of sam2_decoder_fixed.ncnn.param
+//	SAM2_ENCODER   absolute path of sam2-small-encoder_fixed.ncnn.param
+//	SAM2_DECODER   absolute path of sam2-small-decoder_fixed.ncnn.param
 //	SAM2_DEVICE    Vulkan device index (default 0; ignored by the CPU backend)
 //	SAM2_RUNS      timed iterations per stage (default 5)
 //	SAM2_EXPECT    case-insensitive substring the provider string must contain,
@@ -452,8 +452,8 @@ func run() error {
 		return err
 	}
 
-	encoderPath := valueOr("SAM2_ENCODER", modelPath("sam2_encoder_fixed.ncnn.param"))
-	decoderPath := valueOr("SAM2_DECODER", modelPath("sam2_decoder_fixed.ncnn.param"))
+	encoderPath := valueOr("SAM2_ENCODER", modelPath("sam2-small-encoder_fixed.ncnn.param"))
+	decoderPath := valueOr("SAM2_DECODER", modelPath("sam2-small-decoder_fixed.ncnn.param"))
 	deviceID := 0
 	if s := os.Getenv("SAM2_DEVICE"); s != "" {
 		v, convErr := strconv.Atoi(s)

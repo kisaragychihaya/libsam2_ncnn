@@ -46,6 +46,7 @@ endif()
 
 add_library(sam2_ncnn SHARED
   src/sam2_ncnn.cpp
+  src/sam2_vulkan_layers.cpp
   include/sam2_ncnn.h
 )
 
